@@ -1,0 +1,38 @@
+
+services:
+  mongodb:
+    image: mongo:7.0
+    container_name: cdc-mongodb
+
+    restart: unless-stopped
+
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+
+    ports:
+      - "27017:27017"
+
+    volumes:
+      - cdc_mongo_data:/data/db
+
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+  redis:
+    image: redis:7-alpine
+    container_name: cdc-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - cdc_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+volumes:
+  cdc_mongo_data:
+  cdc_redis_data:
