@@ -12,7 +12,7 @@ const checkpointSchema = new mongoose.Schema(
 
     resumeToken: {
       type: mongoose.Schema.Types.Mixed,
-      required: true
+      default: null
     },
 
     operationType: {
@@ -28,14 +28,24 @@ const checkpointSchema = new mongoose.Schema(
     lastSavedAt: {
       type: Date,
       default: Date.now
+    },
+
+    recoveryRequired: {
+      type: Boolean,
+      default: false
+    },
+
+    recoveryReason: {
+      type: String,
+      default: null
+    },
+
+    recoveryDetectedAt: {
+      type: Date,
+      default: null
     }
   },
-  {
-    timestamps: true
-  }
+  { timestamps: true }
 );
 
-module.exports = mongoose.model(
-  "Checkpoint",
-  checkpointSchema
-);
+module.exports = mongoose.model("Checkpoint", checkpointSchema);

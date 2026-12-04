@@ -9,20 +9,25 @@ const { connectRedis } = require("./config/redis");
 
 const startChangeStream = require("./services/changeStreamService");
 const publishChangeEvent = require("./services/redisStreamService");
+
 const {
   startEventConsumer
 } = require("./consumers/eventConsumer");
 
-const recoverPendingEvents = require("./services/recoveryService");
+const {
+  recoverPendingEvents
+} = require("./services/recoveryService");
+const metricsRoutes = require("./routes/metricsRoutes");
 
 
 const app = express();
 
-// Middleware
 app.use(cors());
 app.use(express.json());
 
-// Test API
+app.use("/api/metrics", metricsRoutes);
+
+// Backend health check
 app.get("/", (req, res) => {
   res.status(200).json({
     success: true,
@@ -34,9 +39,7 @@ app.get("/", (req, res) => {
   });
 });
 
-// Start Server
 const PORT = process.env.PORT || 5000;
-
 
 const startServer = async () => {
   try {
@@ -46,15 +49,11 @@ const startServer = async () => {
     // 2. Connect Redis
     await connectRedis();
 
-    // 3. Start MongoDB Change Stream
-    await startChangeStream("cdc_test", async (change) => {
+    // 3. Start Express API
+    app.listen(PORT, () => {
       console.log(
-        "Publishing CDC Event:",
-        change.operationType
+        `CDC Pipeline Backend running on port ${PORT}`
       );
-
-      // Publish must complete before checkpoint is saved
-      await publishChangeEvent(change);
     });
 
     // 4. Start Redis Consumer
@@ -65,20 +64,22 @@ const startServer = async () => {
       );
     });
 
-    // 5. Recover pending events
-    await recoverPendingEvents().catch((error) => {
-      console.error(
-        "Startup Recovery Failed:",
-        error.message
-      );
-    });
+    // 5. Recover pending Redis events
+    await recoverPendingEvents();
 
-    // 6. Start Express Server
-    app.listen(PORT, () => {
-      console.log(
-        `CDC Pipeline Backend running on port ${PORT}`
-      );
-    });
+    // 6. Start MongoDB Change Stream
+    await startChangeStream(
+      "cdc_test",
+      async (change) => {
+        console.log(
+          "Publishing CDC Event:",
+          change.operationType
+        );
+
+        // Publish event before checkpoint save
+        await publishChangeEvent(change);
+      }
+    );
 
   } catch (error) {
     console.error(
@@ -91,4 +92,3 @@ const startServer = async () => {
 };
 
 startServer();
-

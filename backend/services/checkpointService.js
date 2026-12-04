@@ -1,7 +1,7 @@
 
 const Checkpoint = require("../models/Checkpoint");
 
-// Get saved checkpoint for a collection
+// Load checkpoint
 const getCheckpoint = async (collectionName) => {
   try {
     const checkpoint = await Checkpoint.findOne({
@@ -9,30 +9,20 @@ const getCheckpoint = async (collectionName) => {
     }).lean();
 
     if (!checkpoint) {
-      console.log(
-        `No checkpoint found for ${collectionName}`
-      );
-
+      console.log(`No checkpoint found for ${collectionName}`);
       return null;
     }
 
-    console.log(
-      `Checkpoint loaded for ${collectionName}`
-    );
+    console.log(`Checkpoint loaded for ${collectionName}`);
 
     return checkpoint;
-
   } catch (error) {
-    console.error(
-      "Get Checkpoint Failed:",
-      error.message
-    );
-
+    console.error("Get Checkpoint Failed:", error.message);
     throw error;
   }
 };
 
-// Save the latest successfully published resume token
+// Save successfully published event checkpoint
 const saveCheckpoint = async ({
   collectionName,
   resumeToken,
@@ -50,34 +40,63 @@ const saveCheckpoint = async ({
           resumeToken,
           operationType,
           lastEventAt: new Date(),
-          lastSavedAt: new Date()
+          lastSavedAt: new Date(),
+          recoveryRequired: false,
+          recoveryReason: null,
+          recoveryDetectedAt: null
         }
       },
       {
         upsert: true,
-        new: true,
+        returnDocument: "after",
         runValidators: true,
         setDefaultsOnInsert: true
       }
     );
 
-    console.log(
-      `Checkpoint Saved: ${collectionName}`
+    console.log(`Checkpoint Saved: ${collectionName}`);
+
+    return checkpoint;
+  } catch (error) {
+    console.error("Save Checkpoint Failed:", error.message);
+    throw error;
+  }
+};
+
+// Mark checkpoint as requiring full recovery
+const markRecoveryRequired = async ({
+  collectionName,
+  reason
+}) => {
+  try {
+    const checkpoint = await Checkpoint.findOneAndUpdate(
+      { collectionName },
+      {
+        $set: {
+          recoveryRequired: true,
+          recoveryReason: reason,
+          recoveryDetectedAt: new Date()
+        }
+      },
+      {
+        returnDocument: "after",
+        runValidators: true
+      }
+    );
+
+    console.error(
+      `Recovery Required for ${collectionName}: ${reason}`
     );
 
     return checkpoint;
-
   } catch (error) {
-    console.error(
-      "Save Checkpoint Failed:",
-      error.message
-    );
-
+    console.error("Mark Recovery Required Failed:", error.message);
     throw error;
   }
 };
 
 module.exports = {
   getCheckpoint,
-  saveCheckpoint
+  saveCheckpoint,
+  markRecoveryRequired
 };

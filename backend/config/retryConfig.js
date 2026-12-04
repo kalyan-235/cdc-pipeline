@@ -1,22 +1,27 @@
-
 const retryConfig = {
-  // Maximum retry attempts after the initial processing attempt
+  // Change Stream reconnection
+  RECONNECT_BASE_DELAY: 2000,
+  RECONNECT_MAX_DELAY: 60000,
+  RECONNECT_MAX_ATTEMPTS: 10,
+
+  // Retry configuration
   MAX_RETRIES: 3,
-
-  // Initial retry delay: 5 seconds
   BASE_RETRY_DELAY: 5000,
-
-  // Maximum retry delay: 60 seconds
   MAX_RETRY_DELAY: 60000,
 
-  // Redis stream names
+  // Redis Streams
   STREAM_KEY: "cdc:events",
+  RETRY_QUEUE_KEY: "cdc:retry:scheduled",
   DLQ_STREAM_KEY: "cdc:dead-letter",
 
-  // Consumer group
+  // Retry scheduler
+  RETRY_CHECK_INTERVAL: 2000,
+  RETRY_BATCH_SIZE: 10,
+
+  // Consumer Group
   GROUP_NAME: "cdc-consumers",
 
-  // Recovery settings
+  // Pending Event Recovery
   RECOVERY_MIN_IDLE_TIME: 60000,
   RECOVERY_BATCH_SIZE: 10
 };

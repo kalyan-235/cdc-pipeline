@@ -1,7 +1,10 @@
-
 const { redisClient } = require("../config/redis");
 
-const retryConfig = require("../config/retryConfig");
+const { DLQ_STREAM_KEY } = require("../config/retryConfig");
+
+const {
+  recordDeadLetter
+} = require("./metricsService");
 
 const moveToDeadLetterQueue = async ({
   messageId,
@@ -9,9 +12,9 @@ const moveToDeadLetterQueue = async ({
   error
 }) => {
   try {
-    const deadLetterEvent = {
+    const deadLetterPayload = {
       originalMessageId:
-        event.originalMessageId || messageId,
+        messageId || event.originalMessageId || null,
 
       operationType: event.operationType || null,
 
@@ -19,35 +22,42 @@ const moveToDeadLetterQueue = async ({
 
       collection: event.collection || null,
 
-      documentKey: event.documentKey || null,
+      documentKey: JSON.stringify(
+        event.documentKey || null
+      ),
 
-      fullDocument: event.fullDocument || null,
+      fullDocument: JSON.stringify(
+        event.fullDocument || null
+      ),
 
-      retryCount: Number(event.retryCount || 0),
+      retryCount: String(event.retryCount || 0),
 
-      failureReason: error.message,
+      failureReason:
+        error ||
+        event.lastError ||
+        "Maximum retries exceeded",
 
       failedAt: new Date().toISOString(),
 
-      originalEvent: event
+      originalEvent: JSON.stringify(event)
     };
 
-    const dlqMessageId = await redisClient.xAdd(
-      retryConfig.DLQ_STREAM_KEY,
+    const dlqId = await redisClient.xAdd(
+      DLQ_STREAM_KEY,
       "*",
-      {
-        data: JSON.stringify(deadLetterEvent)
-      }
+      deadLetterPayload
     );
+    await recordDeadLetter();
 
-    console.log("Event Moved to Dead Letter Queue");
-    console.log("DLQ Message ID:", dlqMessageId);
+    console.log("Event Moved To Dead Letter Queue:", dlqId);
 
-    return dlqMessageId;
+    console.log("Original Message ID:", messageId);
+
+    return dlqId;
 
   } catch (error) {
     console.error(
-      "Dead Letter Queue Failed:",
+      "Dead Letter Queue Error:",
       error.message
     );
 

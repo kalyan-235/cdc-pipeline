@@ -1,95 +1,123 @@
-
 const { redisClient } = require("../config/redis");
 
-const retryConfig = require("../config/retryConfig");
-const moveToDeadLetterQueue = require("./deadLetterService");
+const {
+  MAX_RETRIES,
+  BASE_RETRY_DELAY,
+  MAX_RETRY_DELAY,
+  STREAM_KEY,
+  RETRY_QUEUE_KEY,
+  RETRY_BATCH_SIZE
+} = require("../config/retryConfig");
 
-const sleep = (ms) =>
-  new Promise((resolve) => setTimeout(resolve, ms));
+const {
+  recordRetryScheduled
+} = require("./metricsService");
 
-const retryFailedEvent = async ({
+// Schedule failed event for future retry
+const scheduleRetry = async ({
   messageId,
   event,
   error
 }) => {
-  try {
-    const currentRetryCount = Number(event?.retryCount || 0);
+  const currentRetryCount = Number(
+    event?.retryCount || 0
+  );
 
-    // Check maximum retry attempts
-    if (currentRetryCount >= retryConfig.MAX_RETRIES) {
-      console.log("Maximum retries exceeded:", messageId);
+  const nextRetryCount = currentRetryCount + 1;
 
-      await moveToDeadLetterQueue({
-        messageId,
-        event,
-        error
-      });
+  // Exponential backoff: 5s, 10s, 20s
+  const retryDelay = Math.min(
+    BASE_RETRY_DELAY *
+      Math.pow(2, currentRetryCount),
+    MAX_RETRY_DELAY
+  );
 
-      // Acknowledge original only after DLQ publish succeeds
-      await redisClient.xAck(
-        retryConfig.STREAM_KEY,
-        retryConfig.GROUP_NAME,
-        messageId
-      );
+  const retryEvent = {
+    ...event,
 
-      return;
-    }
+    retryCount: nextRetryCount,
 
-    // Calculate exponential backoff
-    const nextRetryCount = currentRetryCount + 1;
+    lastError:
+      error?.message || String(error),
 
-    const retryDelay = Math.min(
-      retryConfig.BASE_RETRY_DELAY *
-        Math.pow(2, currentRetryCount),
-      retryConfig.MAX_RETRY_DELAY
-    );
+    lastFailedAt: new Date().toISOString(),
 
-    console.log(
-      `Retry ${nextRetryCount}/${retryConfig.MAX_RETRIES} for ${messageId}`
-    );
+    originalMessageId:
+      event.originalMessageId || messageId
+  };
 
-    console.log(`Retry delay: ${retryDelay / 1000} seconds`);
+  const scheduledAt = Date.now() + retryDelay;
 
-    await sleep(retryDelay);
-
-    const retryEvent = {
-      ...event,
-      retryCount: nextRetryCount,
-      lastError: error.message,
-      lastFailedAt: new Date().toISOString(),
-      originalMessageId: event.originalMessageId || messageId
-    };
-
-    // Publish retry event back to the main stream
-    const newMessageId = await redisClient.xAdd(
-      retryConfig.STREAM_KEY,
-      "*",
+  await redisClient.zAdd(
+    RETRY_QUEUE_KEY,
+    [
       {
-        data: JSON.stringify(retryEvent)
+        score: scheduledAt,
+        value: JSON.stringify(retryEvent)
+      }
+    ]
+  );
+  await recordRetryScheduled();
+
+  console.log(
+    `Retry ${nextRetryCount}/${MAX_RETRIES} scheduled for ${messageId}`
+  );
+
+  console.log(
+    `Retry delay: ${retryDelay / 1000} seconds`
+  );
+};
+
+
+// Publish retries whose scheduled time has arrived
+const processDueRetries = async () => {
+  try {
+    const dueRetries = await redisClient.zRangeByScore(
+      RETRY_QUEUE_KEY,
+      0,
+      Date.now(),
+      {
+        LIMIT: {
+          offset: 0,
+          count: RETRY_BATCH_SIZE
+        }
       }
     );
 
-    console.log("Retry Event Published:", newMessageId);
+    for (const retryData of dueRetries) {
+      const event = JSON.parse(retryData);
 
-    // Acknowledge original after successful re-publishing
-    await redisClient.xAck(
-      retryConfig.STREAM_KEY,
-      retryConfig.GROUP_NAME,
-      messageId
-    );
+      const newMessageId = await redisClient.xAdd(
+        STREAM_KEY,
+        "*",
+        {
+          data: JSON.stringify(event)
+        }
+      );
 
-    console.log("Original Failed Event Acknowledged:", messageId);
+      await redisClient.zRem(
+        RETRY_QUEUE_KEY,
+        retryData
+      );
 
-  } catch (retryError) {
+      console.log(
+        "Scheduled Retry Published:",
+        newMessageId
+      );
+    }
+
+  } catch (error) {
     console.error(
-      "Retry Service Failed:",
-      retryError.message
+      "Retry Scheduler Error:",
+      error.message
     );
 
-    // Original message remains pending if re-publishing or
-    // DLQ publishing fails before acknowledgement.
-    throw retryError;
+    throw error;
   }
 };
 
-module.exports = retryFailedEvent;
+
+module.exports = {
+  scheduleRetry,
+  processDueRetries
+};

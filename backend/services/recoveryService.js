@@ -1,26 +1,33 @@
-
 const { redisClient } = require("../config/redis");
 
-const retryConfig = require("../config/retryConfig");
+const {
+  STREAM_KEY,
+  GROUP_NAME,
+  RECOVERY_MIN_IDLE_TIME,
+  RECOVERY_BATCH_SIZE
+} = require("../config/retryConfig");
 
 const {
   processMessage
 } = require("../consumers/eventConsumer");
 
-const recoverPendingEvents = async (
-  consumerName = `recovery-${process.pid}`
-) => {
+
+const recoverPendingEvents = async () => {
   try {
-    console.log("\nStarting Pending Event Recovery...");
+    const consumerName = `consumer-${process.pid}`;
+
+    console.log(
+      "\nStarting Pending Event Recovery..."
+    );
 
     const result = await redisClient.xAutoClaim(
-      retryConfig.STREAM_KEY,
-      retryConfig.GROUP_NAME,
+      STREAM_KEY,
+      GROUP_NAME,
       consumerName,
-      retryConfig.RECOVERY_MIN_IDLE_TIME,
+      RECOVERY_MIN_IDLE_TIME,
       "0-0",
       {
-        COUNT: retryConfig.RECOVERY_BATCH_SIZE
+        COUNT: RECOVERY_BATCH_SIZE
       }
     );
 
@@ -28,19 +35,26 @@ const recoverPendingEvents = async (
 
     if (messages.length === 0) {
       console.log("No Pending Events Found");
-      return 0;
+      return;
     }
 
     console.log(
-      `Recovered ${messages.length} Pending Events`
+      "Pending Events Found:",
+      messages.length
     );
 
     for (const message of messages) {
-      // Use the same processing and retry logic
+      console.log(
+        "Recovering Message:",
+        message.id
+      );
+
       await processMessage(message);
     }
 
-    return messages.length;
+    console.log(
+      "Pending Event Recovery Completed"
+    );
 
   } catch (error) {
     console.error(
@@ -52,4 +66,7 @@ const recoverPendingEvents = async (
   }
 };
 
-module.exports = recoverPendingEvents;
+
+module.exports = {
+  recoverPendingEvents
+};
