@@ -5,10 +5,19 @@ const {
   recordEventPublished
 } = require("./metricsService");
 
+const {
+  transformEvent
+} = require("./dataTransformationService");
+
+const {
+  sanitizeEvent
+} = require("./dataSanitizationService");
+
 const STREAM_KEY = "cdc:events";
 
 const publishChangeEvent = async (change) => {
   try {
+    // Step 1: Build original CDC event.
     const eventPayload = {
       operationType: change.operationType,
       database: change.ns?.db,
@@ -20,23 +29,34 @@ const publishChangeEvent = async (change) => {
       capturedAt: new Date().toISOString()
     };
 
+    // Step 2: Transform the event.
+    const transformedEvent = transformEvent(eventPayload);
+
+    // Step 3: Sanitize the transformed event.
+    const sanitizedEvent = sanitizeEvent(transformedEvent);
+
+    // Step 4: Publish to Redis.
     const streamId = await redisClient.xAdd(
       STREAM_KEY,
       "*",
       {
-        data: JSON.stringify(eventPayload)
+        data: JSON.stringify(sanitizedEvent)
       }
     );
 
+    // Step 5: Update publishing metrics.
     await recordEventPublished();
 
-    console.log("Redis Event Published:", streamId);
+    console.log(
+      "Transformed and Sanitized Event Published:",
+      streamId
+    );
 
     return streamId;
 
   } catch (error) {
     console.error(
-      "Redis Publishing Failed:",
+      "CDC Event Processing Failed:",
       error.message
     );
 

@@ -9,6 +9,10 @@ const {
 } = require("../config/retryConfig");
 
 const {
+  dispatchToDownstream
+} = require("../services/downstreamDeliveryService");
+
+const {
   scheduleRetry,
   processDueRetries
 } = require("../services/retryService");
@@ -23,13 +27,17 @@ const {
   recordProcessingLatency
 } = require("../services/metricsService");
 
+const {
+  setConsumerStatus
+} = require("../services/workerStatusService");
 
-// Event processing logic
-const processEvent = async (event) => {
+
+// Process individual CDC event
+const processEvent = async (event, messageId) => {
   console.log(
     "Processing Event:",
     event.operationType,
-    event.collection
+    event.collection || event.ns?.coll
   );
 
   // Failure simulation for testing
@@ -42,6 +50,17 @@ const processEvent = async (event) => {
     );
   }
 
+  // Step 23: Dispatch event to downstream destinations
+  await dispatchToDownstream({
+    eventId: messageId,
+    event
+  });
+
+  console.log(
+    "Downstream Dispatch Completed:",
+    messageId
+  );
+
   console.log(
     "Event Processing Logic Completed"
   );
@@ -52,31 +71,40 @@ const processEvent = async (event) => {
 const processMessage = async (message) => {
   const messageId = message.id;
 
+  let event;
+
   try {
-    const event = JSON.parse(
+    // Parse Redis message
+    event = JSON.parse(
       message.message.data
     );
 
-    // Process event
-    await processEvent(event);
+    // Process event and downstream delivery
+    await processEvent(event, messageId);
 
-    // Acknowledge successfully processed event
+    // Acknowledge only after processing completes
     await redisClient.xAck(
       STREAM_KEY,
       GROUP_NAME,
       messageId
     );
 
-    // Step 19: Record successful processing
+    // Record successful processing
     await recordEventProcessed();
 
-    // Step 19: Calculate processing latency
+    // Calculate processing latency
     if (event.capturedAt) {
-      const latency =
-        Date.now() -
-        new Date(event.capturedAt).getTime();
+      const capturedAt = new Date(
+        event.capturedAt
+      ).getTime();
 
-      await recordProcessingLatency(latency);
+      if (Number.isFinite(capturedAt)) {
+        const latency = Date.now() - capturedAt;
+
+        if (latency >= 0) {
+          await recordProcessingLatency(latency);
+        }
+      }
     }
 
     console.log(
@@ -91,13 +119,16 @@ const processMessage = async (message) => {
       error.message
     );
 
-    // Step 19: Record failed processing attempt
+    // Record failed processing attempt
     await recordEventFailed();
 
     try {
-      const event = JSON.parse(
-        message.message.data
-      );
+      // Parse event if parsing failed earlier
+      if (!event) {
+        event = JSON.parse(
+          message.message.data
+        );
+      }
 
       const retryCount = Number(
         event.retryCount || 0
@@ -165,6 +196,9 @@ const processMessage = async (message) => {
 const startEventConsumer = async () => {
   const consumerName = `consumer-${process.pid}`;
 
+  // Update worker status
+  setConsumerStatus("starting");
+
   try {
     // Create Consumer Group
     try {
@@ -191,13 +225,16 @@ const startEventConsumer = async () => {
       }
     }
 
+    // Consumer is ready
+    setConsumerStatus("running");
+
     console.log(
       "Consumer Started:",
       consumerName
     );
 
 
-    // Retry Scheduler
+    // Existing Redis Retry Scheduler
     setInterval(async () => {
       try {
         await processDueRetries();
@@ -240,6 +277,9 @@ const startEventConsumer = async () => {
     }
 
   } catch (error) {
+    // Update actual worker status
+    setConsumerStatus("error");
+
     console.error(
       "Consumer Error:",
       error.message
@@ -252,5 +292,6 @@ const startEventConsumer = async () => {
 
 module.exports = {
   startEventConsumer,
-  processMessage
+  processMessage,
+  processEvent
 };

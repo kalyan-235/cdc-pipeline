@@ -10,6 +10,7 @@ const checkpointSchema = new mongoose.Schema(
       index: true
     },
 
+    // Change Stream checkpoint
     resumeToken: {
       type: mongoose.Schema.Types.Mixed,
       default: null
@@ -30,6 +31,7 @@ const checkpointSchema = new mongoose.Schema(
       default: Date.now
     },
 
+    // Recovery information
     recoveryRequired: {
       type: Boolean,
       default: false
@@ -43,9 +45,48 @@ const checkpointSchema = new mongoose.Schema(
     recoveryDetectedAt: {
       type: Date,
       default: null
+    },
+
+    // Step 22: Snapshot information
+    snapshotId: {
+      type: String,
+      default: null
+    },
+
+    snapshotStatus: {
+      type: String,
+      enum: ["pending", "running", "completed", "failed"],
+      default: "pending"
+    },
+
+    snapshotStartedAt: {
+      type: Date,
+      default: null
+    },
+
+    snapshotCompletedAt: {
+      type: Date,
+      default: null
+    },
+
+    snapshotLastId: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null
+    },
+
+    snapshotCount: {
+      type: Number,
+      default: 0
+    },
+
+    snapshotError: {
+      type: String,
+      default: null
     }
   },
-  { timestamps: true }
+  {
+    timestamps: true
+  }
 );
 
 module.exports = mongoose.model("Checkpoint", checkpointSchema);

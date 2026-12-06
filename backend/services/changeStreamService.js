@@ -8,6 +8,10 @@ const {
 } = require("./checkpointService");
 
 const {
+  runSnapshot
+} = require("./snapshotService");
+
+const {
   recordEventCaptured
 } = require("./metricsService");
 
@@ -17,8 +21,6 @@ const {
   RECONNECT_MAX_ATTEMPTS
 } = require("../config/retryConfig");
 
-
-// Identify expired or unavailable resume token errors
 const isResumeTokenExpired = (error) => {
   if (!error) return false;
 
@@ -29,135 +31,103 @@ const isResumeTokenExpired = (error) => {
     /resume token.*(not found|expired|history lost|no longer)/i.test(
       error.message || ""
     ) ||
-    /ChangeStreamHistoryLost/i.test(
-      error.message || ""
-    )
+    /ChangeStreamHistoryLost/i.test(error.message || "")
   );
 };
 
-
-const startChangeStream = async (
-  collectionName,
-  onChange
-) => {
+const startChangeStream = async (collectionName, onChange) => {
   const db = mongoose.connection.db;
 
   if (!db) {
-    throw new Error(
-      "MongoDB connection is not available"
-    );
+    throw new Error("MongoDB connection is not available");
   }
 
   let stopped = false;
   let recoveryHalted = false;
   let currentStream = null;
   let reconnectAttempts = 0;
-
+  let activeRun = null;
 
   const wait = (milliseconds) =>
-    new Promise((resolve) =>
-      setTimeout(resolve, milliseconds)
-    );
-
+    new Promise((resolve) => setTimeout(resolve, milliseconds));
 
   const getReconnectDelay = () => {
-    const exponent = Math.min(
-      reconnectAttempts - 1,
-      10
-    );
+    const exponent = Math.min(reconnectAttempts - 1, 10);
 
     return Math.min(
-      RECONNECT_BASE_DELAY *
-        Math.pow(2, exponent),
+      RECONNECT_BASE_DELAY * Math.pow(2, exponent),
       RECONNECT_MAX_DELAY
     );
   };
 
+  // Process one live change and checkpoint only after publishing.
+  const publishLiveEvent = async (change) => {
+    await recordEventCaptured();
 
-  // Handle expired resume token
-  const handleHistoryLost = async (error) => {
-    recoveryHalted = true;
+    await onChange(change);
 
-    const reason =
-      error.message ||
-      "MongoDB resume token is no longer available. Full resynchronization is required.";
-
-    console.error(
-      "\n========== RESUME TOKEN RECOVERY REQUIRED =========="
-    );
-
-    console.error(`Collection: ${collectionName}`);
-    console.error(`Reason: ${reason}`);
-
-    console.error(
-      "Automatic reconnect stopped."
-    );
-
-    console.error(
-      "A full snapshot/resynchronization is required."
-    );
-
-    console.error(
-      "=====================================================\n"
-    );
-
-    await markRecoveryRequired({
+    await saveCheckpoint({
       collectionName,
-      reason
+      resumeToken: change._id,
+      operationType: change.operationType
+    });
+
+    console.log("Live Event Checkpoint Saved:", collectionName);
+  };
+
+  // Full snapshot and resynchronization.
+  const performSnapshot = async () => {
+    console.log(
+      `Starting Snapshot / Resynchronization: ${collectionName}`
+    );
+
+    return runSnapshot({
+      collectionName,
+      publishEvent: onChange,
+      batchSize: 100
     });
   };
 
-
-  // Start one Change Stream instance
   const runChangeStream = async () => {
-    const checkpoint = await getCheckpoint(
-      collectionName
-    );
+    const checkpoint = await getCheckpoint(collectionName);
 
-    if (checkpoint?.recoveryRequired) {
-      recoveryHalted = true;
-
-      console.error(
-        `Recovery is already required for ${collectionName}.`
-      );
-
-      return "recovery-required";
-    }
+    const requiresSnapshot =
+      !checkpoint ||
+      checkpoint.recoveryRequired ||
+      checkpoint.snapshotStatus === "failed" ||
+      checkpoint.snapshotStatus === "running";
 
     const options = {
       fullDocument: "updateLookup"
     };
 
-    if (checkpoint?.resumeToken) {
+    if (checkpoint?.resumeToken && !requiresSnapshot) {
       options.resumeAfter = checkpoint.resumeToken;
 
       console.log(
         `Resuming Change Stream for ${collectionName}`
       );
-
     } else {
       console.log(
-        `Starting New Change Stream for ${collectionName}`
+        `Opening Fresh Change Stream for ${collectionName}`
       );
     }
 
-    const stream = db
-      .collection(collectionName)
-      .watch([], options);
+    // Open stream BEFORE snapshot to avoid missing new changes.
+    const stream = db.collection(collectionName).watch([], options);
 
     currentStream = stream;
 
-    console.log(
-      `Change Stream started: ${collectionName}`
-    );
+    console.log(`Change Stream opened: ${collectionName}`);
 
-
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       let settled = false;
+      let snapshotInProgress = requiresSnapshot;
       let processingBlocked = false;
 
-      let processingQueue = Promise.resolve();
+      const bufferedEvents = [];
 
+      let processingQueue = Promise.resolve();
 
       const finish = (reason) => {
         if (settled) return;
@@ -166,96 +136,66 @@ const startChangeStream = async (
         resolve(reason);
       };
 
+      const fail = (error) => {
+        if (settled) return;
 
-      // Listen for MongoDB changes
+        settled = true;
+        reject(error);
+      };
+
+      // Receive changes while snapshot is running.
       stream.on("change", (change) => {
+        if (stopped || recoveryHalted || processingBlocked) {
+          return;
+        }
+
+        if (snapshotInProgress) {
+          bufferedEvents.push(change);
+
+          console.log(
+            "Live Event Buffered During Snapshot:",
+            change.operationType
+          );
+
+          return;
+        }
+
         processingQueue = processingQueue
           .then(async () => {
-            if (
-              processingBlocked ||
-              stopped ||
-              recoveryHalted
-            ) {
+            if (stopped || recoveryHalted || processingBlocked) {
               return;
             }
 
-            try {
-              console.log(
-                "CDC Event Captured:",
-                change.operationType
-              );
-
-              // Step 19: Record captured event
-              await recordEventCaptured();
-
-              // Publish event to Redis
-              await onChange(change);
-
-              // Save checkpoint only after successful publish
-              await saveCheckpoint({
-                collectionName,
-                resumeToken: change._id,
-                operationType: change.operationType
-              });
-
-              console.log(
-                "Checkpoint Saved:",
-                collectionName
-              );
-
-            } catch (error) {
-              processingBlocked = true;
-
-              console.error(
-                "Event Processing Failed:",
-                error.message
-              );
-
-              console.error(
-                "Checkpoint NOT advanced."
-              );
-
-              finish("processing-error");
-
-              await stream.close().catch(() => {});
-            }
+            await publishLiveEvent(change);
           })
-          .catch((error) => {
+          .catch(async (error) => {
+            processingBlocked = true;
+
             console.error(
-              "Change Processing Queue Error:",
+              "Live Event Processing Failed:",
               error.message
             );
 
-            processingBlocked = true;
             finish("processing-error");
 
-            stream.close().catch(() => {});
+            await stream.close().catch(() => {});
           });
       });
 
-
-      // Handle Change Stream errors
       stream.on("error", async (error) => {
-        console.error(
-          "Change Stream Error:",
-          error.message
-        );
+        console.error("Change Stream Error:", error.message);
 
         if (isResumeTokenExpired(error)) {
           try {
-            await handleHistoryLost(error);
+            await markRecoveryRequired({
+              collectionName,
+              reason: error.message
+            });
 
+            finish("recovery-required");
           } catch (recoveryError) {
-            console.error(
-              "Could not save recovery status:",
-              recoveryError.message
-            );
-
-            recoveryHalted = true;
+            fail(recoveryError);
           }
-
-          finish("recovery-required");
-
         } else {
           finish("error");
         }
@@ -263,31 +203,71 @@ const startChangeStream = async (
         await stream.close().catch(() => {});
       });
 
-
-      // Handle stream closure
       stream.on("close", () => {
-        console.log(
-          `Change Stream Closed: ${collectionName}`
-        );
-
+        console.log(`Change Stream Closed: ${collectionName}`);
         finish("closed");
       });
+
+      // Snapshot starts only after the stream has been opened.
+      const initialize = async () => {
+        try {
+          if (requiresSnapshot) {
+            await performSnapshot();
+          }
+
+          snapshotInProgress = false;
+
+          console.log(
+            `Processing ${bufferedEvents.length} buffered events`
+          );
+
+          // Publish buffered live changes in arrival order.
+          for (const change of bufferedEvents) {
+            if (stopped || recoveryHalted || processingBlocked) {
+              return;
+            }
+
+            await publishLiveEvent(change);
+          }
+
+          bufferedEvents.length = 0;
+
+          console.log(
+            `Snapshot and buffered events completed: ${collectionName}`
+          );
+
+        } catch (error) {
+          processingBlocked = true;
+
+          console.error(
+            "Snapshot Initialization Failed:",
+            error.message
+          );
+
+          finish("snapshot-error");
+
+          await stream.close().catch(() => {});
+        }
+      };
+
+      initialize();
     });
   };
 
-
-  // Automatic reconnection supervisor
   const superviseChangeStream = async () => {
     while (!stopped && !recoveryHalted) {
       try {
         const result = await runChangeStream();
 
-        if (
-          stopped ||
-          recoveryHalted ||
-          result === "recovery-required"
-        ) {
-          break;
+        if (stopped || recoveryHalted) break;
+
+        if (result === "recovery-required") {
+          // Attempt a new stream and full snapshot.
+          console.log(
+            "Resume token recovery detected. Preparing resynchronization."
+          );
+
+          continue;
         }
 
         reconnectAttempts++;
@@ -300,24 +280,21 @@ const startChangeStream = async (
         if (stopped) break;
 
         console.error(
-          "Change Stream Startup Failed:",
+          "Change Stream Supervisor Error:",
           error.message
         );
 
         if (isResumeTokenExpired(error)) {
           try {
-            await handleHistoryLost(error);
-
-          } catch (recoveryError) {
+            await markRecoveryRequired({
+              collectionName,
+              reason: error.message
+            });
+          } catch (markError) {
+            console.error(markError.message);
             recoveryHalted = true;
-
-            console.error(
-              "Recovery Status Update Failed:",
-              recoveryError.message
-            );
+            break;
           }
-
-          break;
         }
 
         reconnectAttempts++;
@@ -325,27 +302,17 @@ const startChangeStream = async (
 
       if (stopped || recoveryHalted) break;
 
-      const delay = getReconnectDelay();
-
-      if (
-        reconnectAttempts > RECONNECT_MAX_ATTEMPTS
-      ) {
+      if (reconnectAttempts > RECONNECT_MAX_ATTEMPTS) {
         console.warn(
           "Reconnect attempt limit reached. Continuing with maximum delay."
         );
       }
 
-      console.log(
-        `Reconnecting in ${delay / 1000} seconds...`
-      );
+      const delay = getReconnectDelay();
+
+      console.log(`Reconnecting in ${delay / 1000} seconds...`);
 
       await wait(delay);
-    }
-
-    if (recoveryHalted) {
-      console.error(
-        `Change Stream halted. Full recovery required for ${collectionName}.`
-      );
     }
 
     console.log(
@@ -353,29 +320,28 @@ const startChangeStream = async (
     );
   };
 
+  activeRun = superviseChangeStream();
 
-  superviseChangeStream().catch((error) => {
+  activeRun.catch((error) => {
     console.error(
       "Change Stream Supervisor Failed:",
       error.message
     );
   });
 
-
   return {
     stop: async () => {
-      console.log(
-        `Stopping Change Stream: ${collectionName}`
-      );
+      console.log(`Stopping Change Stream: ${collectionName}`);
 
       stopped = true;
 
       if (currentStream) {
         await currentStream.close().catch(() => {});
       }
+
+      await activeRun;
     }
   };
 };
-
 
 module.exports = startChangeStream;

@@ -1,7 +1,10 @@
 
+const mongoose = require("mongoose");
+
 const { redisClient } = require("../config/redis");
 
 const Checkpoint = require("../models/Checkpoint");
+const Delivery = require("../models/Delivery");
 
 const {
   STREAM_KEY,
@@ -10,8 +13,17 @@ const {
   DLQ_STREAM_KEY
 } = require("../config/retryConfig");
 
+const {
+  getConsumerStatus
+} = require("./workerStatusService");
+
+const {
+  isDownstreamRetryWorkerRunning
+} = require("./downstreamRetryService");
+
 const METRICS_KEY = "cdc:metrics";
-const PROCESSED_TIMELINE_KEY = "cdc:metrics:processed:timeline";
+const PROCESSED_TIMELINE_KEY =
+  "cdc:metrics:processed:timeline";
 
 const processStartedAt = Date.now();
 
@@ -21,27 +33,26 @@ let timelineSequence = 0;
 // Safely increment a Redis metric
 const incrementMetric = async (field, amount = 1) => {
   try {
+    if (!redisClient.isReady) return;
+
     await redisClient.hIncrBy(
       METRICS_KEY,
       field,
       amount
     );
   } catch (error) {
-    console.error(
-      "Metrics Update Failed:",
-      error.message
-    );
+    console.error("Metrics Update Failed:", error.message);
   }
 };
 
 
-// Event captured by MongoDB Change Stream
+// Event captured
 const recordEventCaptured = async () => {
   await incrementMetric("eventsCaptured");
 };
 
 
-// Event published to Redis Stream
+// Event published
 const recordEventPublished = async () => {
   await incrementMetric("eventsPublished");
 };
@@ -52,6 +63,8 @@ const recordEventProcessed = async () => {
   await incrementMetric("eventsProcessed");
 
   try {
+    if (!redisClient.isReady) return;
+
     timelineSequence += 1;
 
     const member =
@@ -59,21 +72,18 @@ const recordEventProcessed = async () => {
 
     await redisClient.zAdd(
       PROCESSED_TIMELINE_KEY,
-      [
-        {
-          score: Date.now(),
-          value: member
-        }
-      ]
+      [{
+        score: Date.now(),
+        value: member
+      }]
     );
 
-    // Keep only the latest 24 hours of timeline data
+    // Retain latest 24 hours
     await redisClient.zRemRangeByScore(
       PROCESSED_TIMELINE_KEY,
       0,
       Date.now() - 24 * 60 * 60 * 1000
     );
-
   } catch (error) {
     console.error(
       "Processing Timeline Update Failed:",
@@ -83,7 +93,7 @@ const recordEventProcessed = async () => {
 };
 
 
-// Event processing failed
+// Event failed
 const recordEventFailed = async () => {
   await incrementMetric("eventsFailed");
 };
@@ -95,13 +105,13 @@ const recordRetryScheduled = async () => {
 };
 
 
-// Event moved to Dead Letter Queue
+// Event moved to DLQ
 const recordDeadLetter = async () => {
   await incrementMetric("deadLetterEvents");
 };
 
 
-// Record processing latency
+// Processing latency
 const recordProcessingLatency = async (latencyMs) => {
   if (
     typeof latencyMs !== "number" ||
@@ -115,12 +125,16 @@ const recordProcessingLatency = async (latencyMs) => {
     "processingLatencyTotalMs",
     Math.round(latencyMs)
   );
+
+  await incrementMetric("processingLatencySamples");
 };
 
 
-// Safely get Redis stream length
+// Redis stream length
 const getStreamLength = async (streamKey) => {
   try {
+    if (!redisClient.isReady) return 0;
+
     return await redisClient.xLen(streamKey);
   } catch {
     return 0;
@@ -128,9 +142,11 @@ const getStreamLength = async (streamKey) => {
 };
 
 
-// Get pending messages count
+// Redis pending count
 const getPendingCount = async () => {
   try {
+    if (!redisClient.isReady) return 0;
+
     const result = await redisClient.xPending(
       STREAM_KEY,
       GROUP_NAME
@@ -143,26 +159,26 @@ const getPendingCount = async () => {
 };
 
 
-// Get retry queue count
+// Retry queue count
 const getRetryQueueCount = async () => {
   try {
-    return await redisClient.zCard(
-      RETRY_QUEUE_KEY
-    );
+    if (!redisClient.isReady) return 0;
+
+    return await redisClient.zCard(RETRY_QUEUE_KEY);
   } catch {
     return 0;
   }
 };
 
 
-// Get processed events in the last 60 seconds
+// Events processed in the last minute
 const getEventsPerMinute = async () => {
   try {
-    const oneMinuteAgo = Date.now() - 60000;
+    if (!redisClient.isReady) return 0;
 
     return await redisClient.zCount(
       PROCESSED_TIMELINE_KEY,
-      oneMinuteAgo,
+      Date.now() - 60000,
       "+inf"
     );
   } catch {
@@ -171,16 +187,14 @@ const getEventsPerMinute = async () => {
 };
 
 
-// Get latest checkpoint
+// Latest checkpoint
 const getLatestCheckpoint = async () => {
   try {
     const checkpoint = await Checkpoint.findOne()
       .sort({ lastSavedAt: -1 })
       .lean();
 
-    if (!checkpoint) {
-      return null;
-    }
+    if (!checkpoint) return null;
 
     return {
       collectionName: checkpoint.collectionName,
@@ -200,8 +214,91 @@ const getLatestCheckpoint = async () => {
 };
 
 
-// Main metrics function
+// Downstream delivery statistics
+const getDeliveryMetrics = async () => {
+  const emptyStats = {
+    total: 0,
+    pending: 0,
+    delivered: 0,
+    failed: 0,
+    dead: 0
+  };
+
+  try {
+    const results = await Delivery.aggregate([
+      {
+        $group: {
+          _id: "$status",
+          count: { $sum: 1 }
+        }
+      }
+    ]);
+
+    const stats = { ...emptyStats };
+
+    for (const item of results) {
+      if (Object.prototype.hasOwnProperty.call(stats, item._id)) {
+        stats[item._id] = item.count;
+      }
+    }
+
+    stats.total =
+      stats.pending +
+      stats.delivered +
+      stats.failed +
+      stats.dead;
+
+    return stats;
+  } catch (error) {
+    console.error(
+      "Delivery Metrics Error:",
+      error.message
+    );
+
+    return {
+      ...emptyStats,
+      unavailable: true
+    };
+  }
+};
+
+
+// Format uptime
+const formatUptime = (seconds) => {
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const remainingSeconds = seconds % 60;
+
+  return `${days}d ${hours}h ${minutes}m ${remainingSeconds}s`;
+};
+
+
+// Main pipeline metrics
 const getPipelineMetrics = async () => {
+  const mongoStatus =
+    mongoose.connection.readyState === 1
+      ? "connected"
+      : "disconnected";
+
+  let redisStatus = "disconnected";
+
+  try {
+    if (redisClient.isReady) {
+      await redisClient.ping();
+      redisStatus = "connected";
+    }
+  } catch {
+    redisStatus = "disconnected";
+  }
+
+  const consumerStatus = getConsumerStatus();
+
+  const downstreamWorkerStatus =
+    isDownstreamRetryWorkerRunning()
+      ? "running"
+      : "stopped";
+
   const [
     storedMetrics,
     streamLength,
@@ -209,72 +306,79 @@ const getPipelineMetrics = async () => {
     retryQueueSize,
     deadLetterCount,
     eventsPerMinute,
-    latestCheckpoint
+    latestCheckpoint,
+    deliveryMetrics
   ] = await Promise.all([
-    redisClient.hGetAll(METRICS_KEY).catch(() => ({})),
+    redisStatus === "connected"
+      ? redisClient.hGetAll(METRICS_KEY).catch(() => ({}))
+      : Promise.resolve({}),
+
     getStreamLength(STREAM_KEY),
     getPendingCount(),
     getRetryQueueCount(),
     getStreamLength(DLQ_STREAM_KEY),
     getEventsPerMinute(),
-    getLatestCheckpoint()
+    getLatestCheckpoint(),
+    mongoStatus === "connected"
+      ? getDeliveryMetrics()
+      : Promise.resolve({
+          total: 0,
+          pending: 0,
+          delivered: 0,
+          failed: 0,
+          dead: 0,
+          unavailable: true
+        })
   ]);
 
-  const eventsCaptured = Number(
-    storedMetrics.eventsCaptured || 0
-  );
+  const eventsCaptured =
+    Number(storedMetrics.eventsCaptured || 0);
 
-  const eventsPublished = Number(
-    storedMetrics.eventsPublished || 0
-  );
+  const eventsPublished =
+    Number(storedMetrics.eventsPublished || 0);
 
-  const eventsProcessed = Number(
-    storedMetrics.eventsProcessed || 0
-  );
+  const eventsProcessed =
+    Number(storedMetrics.eventsProcessed || 0);
 
-  const eventsFailed = Number(
-    storedMetrics.eventsFailed || 0
-  );
+  const eventsFailed =
+    Number(storedMetrics.eventsFailed || 0);
 
-  const retryAttempts = Number(
-    storedMetrics.retryAttempts || 0
-  );
+  const retryAttempts =
+    Number(storedMetrics.retryAttempts || 0);
 
-  const deadLetterEvents = Number(
-    storedMetrics.deadLetterEvents || 0
-  );
+  const deadLetterEvents =
+    Number(storedMetrics.deadLetterEvents || 0);
 
-  const totalLatency = Number(
-    storedMetrics.processingLatencyTotalMs || 0
-  );
+  const totalLatency =
+    Number(storedMetrics.processingLatencyTotalMs || 0);
+
+  const latencySamples =
+    Number(storedMetrics.processingLatencySamples || 0);
 
   const averageLatency =
-    eventsProcessed > 0
-      ? Number(
-          (totalLatency / eventsProcessed).toFixed(2)
-        )
+    latencySamples > 0
+      ? Number((totalLatency / latencySamples).toFixed(2))
       : 0;
-
-  let redisStatus = "disconnected";
-
-  try {
-    await redisClient.ping();
-    redisStatus = "connected";
-  } catch {
-    redisStatus = "disconnected";
-  }
 
   const uptimeSeconds = Math.floor(
     (Date.now() - processStartedAt) / 1000
   );
 
+  const pipelineStatus =
+    mongoStatus === "connected" &&
+    redisStatus === "connected" &&
+    consumerStatus === "running"
+      ? "running"
+      : "degraded";
+
   return {
-    pipelineStatus:
-      redisStatus === "connected" ? "running" : "degraded",
+    pipelineStatus,
 
     services: {
+      mongodb: mongoStatus,
       redis: redisStatus,
-      worker: "running"
+      consumer: consumerStatus,
+      downstreamRetryWorker: downstreamWorkerStatus
     },
 
     events: {
@@ -293,9 +397,15 @@ const getPipelineMetrics = async () => {
       deadLetterCount
     },
 
+    downstream: deliveryMetrics,
+
     performance: {
       eventsPerMinute,
-      averageProcessingLatencyMs: averageLatency
+      eventsPerSecond: Number(
+        (eventsPerMinute / 60).toFixed(2)
+      ),
+      averageProcessingLatencyMs: averageLatency,
+      latencySamples
     },
 
     uptime: {
@@ -307,17 +417,6 @@ const getPipelineMetrics = async () => {
 
     lastUpdatedAt: new Date().toISOString()
   };
-};
-
-
-// Format uptime
-const formatUptime = (seconds) => {
-  const days = Math.floor(seconds / 86400);
-  const hours = Math.floor((seconds % 86400) / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  const remainingSeconds = seconds % 60;
-
-  return `${days}d ${hours}h ${minutes}m ${remainingSeconds}s`;
 };
 
 

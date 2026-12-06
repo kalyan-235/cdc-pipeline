@@ -13,8 +13,6 @@ const getCheckpoint = async (collectionName) => {
       return null;
     }
 
-    console.log(`Checkpoint loaded for ${collectionName}`);
-
     return checkpoint;
   } catch (error) {
     console.error("Get Checkpoint Failed:", error.message);
@@ -22,7 +20,7 @@ const getCheckpoint = async (collectionName) => {
   }
 };
 
-// Save successfully published event checkpoint
+// Save Change Stream checkpoint
 const saveCheckpoint = async ({
   collectionName,
   resumeToken,
@@ -33,7 +31,7 @@ const saveCheckpoint = async ({
       throw new Error("Resume token is required");
     }
 
-    const checkpoint = await Checkpoint.findOneAndUpdate(
+    return await Checkpoint.findOneAndUpdate(
       { collectionName },
       {
         $set: {
@@ -53,17 +51,13 @@ const saveCheckpoint = async ({
         setDefaultsOnInsert: true
       }
     );
-
-    console.log(`Checkpoint Saved: ${collectionName}`);
-
-    return checkpoint;
   } catch (error) {
     console.error("Save Checkpoint Failed:", error.message);
     throw error;
   }
 };
 
-// Mark checkpoint as requiring full recovery
+// Mark full recovery as required
 const markRecoveryRequired = async ({
   collectionName,
   reason
@@ -79,8 +73,10 @@ const markRecoveryRequired = async ({
         }
       },
       {
+        upsert: true,
         returnDocument: "after",
-        runValidators: true
+        runValidators: true,
+        setDefaultsOnInsert: true
       }
     );
 
@@ -95,8 +91,131 @@ const markRecoveryRequired = async ({
   }
 };
 
+// Step 22: Start snapshot
+const startSnapshot = async ({
+  collectionName,
+  snapshotId
+}) => {
+  try {
+    return await Checkpoint.findOneAndUpdate(
+      { collectionName },
+      {
+        $set: {
+          snapshotId,
+          snapshotStatus: "running",
+          snapshotStartedAt: new Date(),
+          snapshotCompletedAt: null,
+          snapshotLastId: null,
+          snapshotCount: 0,
+          snapshotError: null
+        }
+      },
+      {
+        upsert: true,
+        returnDocument: "after",
+        runValidators: true,
+        setDefaultsOnInsert: true
+      }
+    );
+  } catch (error) {
+    console.error("Start Snapshot Failed:", error.message);
+    throw error;
+  }
+};
+
+// Step 22: Save snapshot progress
+const updateSnapshotProgress = async ({
+  collectionName,
+  lastId,
+  count
+}) => {
+  try {
+    return await Checkpoint.findOneAndUpdate(
+      { collectionName },
+      {
+        $set: {
+          snapshotLastId: lastId,
+          snapshotCount: count
+        }
+      },
+      {
+        returnDocument: "after",
+        runValidators: true
+      }
+    );
+  } catch (error) {
+    console.error("Snapshot Progress Update Failed:", error.message);
+    throw error;
+  }
+};
+
+// Step 22: Mark snapshot completed
+const completeSnapshot = async ({
+  collectionName,
+  count
+}) => {
+  try {
+    return await Checkpoint.findOneAndUpdate(
+      { collectionName },
+      {
+        $set: {
+          snapshotStatus: "completed",
+          snapshotCompletedAt: new Date(),
+          snapshotCount: count,
+          snapshotError: null,
+          recoveryRequired: false,
+          recoveryReason: null,
+          recoveryDetectedAt: null
+        }
+      },
+      {
+        returnDocument: "after",
+        runValidators: true
+      }
+    );
+  } catch (error) {
+    console.error("Complete Snapshot Failed:", error.message);
+    throw error;
+  }
+};
+
+// Step 22: Mark snapshot failed
+const failSnapshot = async ({
+  collectionName,
+  error
+}) => {
+  try {
+    return await Checkpoint.findOneAndUpdate(
+      { collectionName },
+      {
+        $set: {
+          snapshotStatus: "failed",
+          snapshotError: error.message || String(error),
+          recoveryRequired: true,
+          recoveryReason: error.message || String(error)
+        }
+      },
+      {
+        returnDocument: "after",
+        runValidators: true
+      }
+    );
+  } catch (updateError) {
+    console.error(
+      "Snapshot Failure Status Update Failed:",
+      updateError.message
+    );
+
+    throw updateError;
+  }
+};
+
 module.exports = {
   getCheckpoint,
   saveCheckpoint,
-  markRecoveryRequired
+  markRecoveryRequired,
+  startSnapshot,
+  updateSnapshotProgress,
+  completeSnapshot,
+  failSnapshot
 };
