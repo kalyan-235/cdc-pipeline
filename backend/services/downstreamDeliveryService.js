@@ -1,8 +1,13 @@
 
 const Delivery = require("../models/Delivery");
+
 const {
   getDownstreamDestinations
 } = require("../config/downstreamConfig");
+
+const {
+  emitToAdmins
+} = require("./socketService");
 
 const MAX_ATTEMPTS = 5;
 const BASE_RETRY_DELAY = 5000;
@@ -13,6 +18,22 @@ const getRetryDelay = (attempts) => {
     BASE_RETRY_DELAY * Math.pow(2, Math.max(0, attempts - 1)),
     MAX_RETRY_DELAY
   );
+};
+
+// Send delivery status updates to connected admin dashboards.
+const emitDeliveryUpdate = (delivery) => {
+  emitToAdmins("delivery:updated", {
+    eventId: delivery.eventId,
+    deliveryId: delivery._id?.toString(),
+    destinationName: delivery.destinationName,
+    status: delivery.status,
+    attempts: delivery.attempts,
+    maxAttempts: delivery.maxAttempts,
+    responseStatus: delivery.responseStatus,
+    lastError: delivery.lastError,
+    deliveredAt: delivery.deliveredAt,
+    nextAttemptAt: delivery.nextAttemptAt
+  });
 };
 
 const sendWebhook = async (destination, payload) => {
@@ -84,6 +105,9 @@ const deliverToDestination = async (delivery) => {
 
     await delivery.save();
 
+    // Notify dashboard about successful delivery.
+    emitDeliveryUpdate(delivery);
+
     console.log(
       `Downstream Delivered: ${delivery.destinationName}`
     );
@@ -104,6 +128,9 @@ const deliverToDestination = async (delivery) => {
     }
 
     await delivery.save();
+
+    // Notify dashboard about failed/dead delivery.
+    emitDeliveryUpdate(delivery);
 
     console.error(
       `Downstream Delivery Failed: ${delivery.destinationName}`,

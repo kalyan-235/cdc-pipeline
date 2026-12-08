@@ -31,8 +31,12 @@ const {
   setConsumerStatus
 } = require("../services/workerStatusService");
 
+const {
+  emitToAdmins
+} = require("../services/socketService");
 
-// Process individual CDC event
+
+// Process individual CDC event.
 const processEvent = async (event, messageId) => {
   console.log(
     "Processing Event:",
@@ -40,7 +44,7 @@ const processEvent = async (event, messageId) => {
     event.collection || event.ns?.coll
   );
 
-  // Failure simulation for testing
+  // Failure simulation for testing.
   if (
     process.env.ENABLE_CDC_FAILURE_TESTS === "true" &&
     event.simulateFailure === true
@@ -50,7 +54,7 @@ const processEvent = async (event, messageId) => {
     );
   }
 
-  // Step 23: Dispatch event to downstream destinations
+  // Dispatch event to downstream destinations.
   await dispatchToDownstream({
     eventId: messageId,
     event
@@ -67,32 +71,32 @@ const processEvent = async (event, messageId) => {
 };
 
 
-// Process individual Redis message
+// Process individual Redis message.
 const processMessage = async (message) => {
   const messageId = message.id;
 
   let event;
 
   try {
-    // Parse Redis message
+    // Parse Redis message.
     event = JSON.parse(
       message.message.data
     );
 
-    // Process event and downstream delivery
+    // Process event and downstream delivery.
     await processEvent(event, messageId);
 
-    // Acknowledge only after processing completes
+    // Acknowledge only after processing completes.
     await redisClient.xAck(
       STREAM_KEY,
       GROUP_NAME,
       messageId
     );
 
-    // Record successful processing
+    // Record successful processing.
     await recordEventProcessed();
 
-    // Calculate processing latency
+    // Calculate processing latency.
     if (event.capturedAt) {
       const capturedAt = new Date(
         event.capturedAt
@@ -107,6 +111,15 @@ const processMessage = async (message) => {
       }
     }
 
+    // Notify connected dashboards.
+    emitToAdmins("event:processed", {
+      messageId,
+      operationType: event.operationType,
+      collection: event.collection || event.ns?.coll,
+      documentKey: event.documentKey,
+      processedAt: new Date().toISOString()
+    });
+
     console.log(
       "Event Processed Successfully:",
       messageId
@@ -119,11 +132,19 @@ const processMessage = async (message) => {
       error.message
     );
 
-    // Record failed processing attempt
+    // Record failed processing attempt.
     await recordEventFailed();
 
+    // Notify dashboards about processing failure.
+    emitToAdmins("event:failed", {
+      messageId,
+      operationType: event?.operationType,
+      collection: event?.collection || event?.ns?.coll,
+      error: error.message
+    });
+
     try {
-      // Parse event if parsing failed earlier
+      // Parse event if parsing failed earlier.
       if (!event) {
         event = JSON.parse(
           message.message.data
@@ -134,7 +155,7 @@ const processMessage = async (message) => {
         event.retryCount || 0
       );
 
-      // Maximum retries reached
+      // Maximum retries reached.
       if (retryCount >= MAX_RETRIES) {
         console.log(
           "Maximum Retries Reached. Moving to DLQ..."
@@ -146,12 +167,21 @@ const processMessage = async (message) => {
           error: error.message
         });
 
-        // ACK only after DLQ publishing succeeds
+        // ACK only after DLQ publishing succeeds.
         await redisClient.xAck(
           STREAM_KEY,
           GROUP_NAME,
           messageId
         );
+
+        // Notify dashboards about DLQ movement.
+        emitToAdmins("event:dead-letter", {
+          messageId,
+          operationType: event.operationType,
+          collection: event.collection || event.ns?.coll,
+          retryCount,
+          error: error.message
+        });
 
         console.log(
           "Failed Event Acknowledged After DLQ:",
@@ -161,14 +191,23 @@ const processMessage = async (message) => {
         return;
       }
 
-      // Schedule retry
+      // Schedule retry.
       await scheduleRetry({
         messageId,
         event,
         error
       });
 
-      // ACK original only after retry is scheduled
+      // Notify dashboards after retry scheduling succeeds.
+      emitToAdmins("event:retry", {
+        messageId,
+        operationType: event.operationType,
+        collection: event.collection || event.ns?.coll,
+        retryCount: retryCount + 1,
+        error: error.message
+      });
+
+      // ACK original only after retry is scheduled.
       await redisClient.xAck(
         STREAM_KEY,
         GROUP_NAME,
@@ -186,21 +225,21 @@ const processMessage = async (message) => {
         retryError.message
       );
 
-      // Original message remains pending
+      // Original message remains pending.
     }
   }
 };
 
 
-// Start Redis Consumer
+// Start Redis Consumer.
 const startEventConsumer = async () => {
   const consumerName = `consumer-${process.pid}`;
 
-  // Update worker status
+  // Update worker status.
   setConsumerStatus("starting");
 
   try {
-    // Create Consumer Group
+    // Create Consumer Group.
     try {
       await redisClient.xGroupCreate(
         STREAM_KEY,
@@ -225,7 +264,7 @@ const startEventConsumer = async () => {
       }
     }
 
-    // Consumer is ready
+    // Consumer is ready.
     setConsumerStatus("running");
 
     console.log(
@@ -233,8 +272,7 @@ const startEventConsumer = async () => {
       consumerName
     );
 
-
-    // Existing Redis Retry Scheduler
+    // Existing Redis Retry Scheduler.
     setInterval(async () => {
       try {
         await processDueRetries();
@@ -247,8 +285,7 @@ const startEventConsumer = async () => {
       }
     }, RETRY_CHECK_INTERVAL);
 
-
-    // Continuously read messages
+    // Continuously read messages.
     while (true) {
       const response = await redisClient.xReadGroup(
         GROUP_NAME,
@@ -277,7 +314,7 @@ const startEventConsumer = async () => {
     }
 
   } catch (error) {
-    // Update actual worker status
+    // Update actual worker status.
     setConsumerStatus("error");
 
     console.error(
